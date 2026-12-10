@@ -1,0 +1,18 @@
+# Python caches and virtual environments
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+env/
+
+# Safety net. The monitor keeps API keys, the signing key, the baseline,
+# vault, cache, quarantine and alert log in ~/.code-integrity-monitor,
+# outside this repository. Never commit any of it if a copy lands here.
+.code-integrity-monitor/
+secrets.json
+.env
+.env.*
+
+# Temporary files the monitor writes while swapping files into place
+.cim-*.tmp

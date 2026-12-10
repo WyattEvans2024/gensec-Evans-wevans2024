@@ -1,0 +1,5 @@
+# Code integrity monitor - needs Python 3.11 or newer.
+# Part 1 (the integrity engine) uses only the standard library.
+
+# Running the tests
+pytest>=8.0
