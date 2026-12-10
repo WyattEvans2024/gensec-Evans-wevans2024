@@ -19,6 +19,11 @@ Safety rules the engine follows:
   already knows, and every path it touches stays inside the watched folder.
 * Symbolic links and Windows junctions are never followed. They are reported
   as entries of their own and can be quarantined, but never baselined.
+* Names Windows would quietly rewrite (a trailing dot or space, device names
+  such as NUL) are reported as unreadable and never opened, because opening
+  them by path would reach a different file.
+* Operations hold a lock on the data folder, so two parts of the monitor
+  running at once (the watcher and the MCP server) never interleave changes.
 * Files are hashed while they are copied into the vault, so a vault copy holds
   exactly the bytes that were hashed; it is verified again before a restore.
 * A restore keeps whatever it replaces in the quarantine folder.
@@ -34,6 +39,7 @@ Nothing here prints. Progress is reported through an optional
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import hmac
 import json
@@ -42,15 +48,17 @@ import re
 import shutil
 import stat
 import tempfile
-from collections.abc import Callable, Iterable, Mapping
+import threading
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path, PurePosixPath
-from typing import Any, NamedTuple
+from typing import Any, BinaryIO, NamedTuple, TypeVar
 
 import config
-from fileutils import make_temp_file, replace_file, write_json_atomic
+from fileutils import LOCK_TIMEOUT_SECONDS, exclusive_lock, make_temp_file, replace_file, write_json_atomic
 
 CHUNK_SIZE = 1024 * 1024  # bytes read at a time while hashing or copying
 FORMAT_VERSION = 1  # layout version of baseline.json and cache.json
@@ -59,15 +67,16 @@ UNREADABLE = "unreadable"  # stand-in hash reported for a file that could not be
 SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 EventCallback = Callable[[str, dict[str, Any]], None]
+Operation = TypeVar("Operation", bound=Callable[..., Any])
 
 
 class Event(StrEnum):
     """Event types sent to ``on_event``, each noted with the keys of its data."""
 
     SCAN_STARTED = "scan_started"  # files, to_hash, full_rehash
-    FILE_HASHED = "file_hashed"  # path, done, total
+    FILE_HASHED = "file_hashed"  # path, sha256, done, total
     FILE_UNREADABLE = "file_unreadable"  # path, error
-    SCAN_FINISHED = "scan_finished"  # hashed, reused
+    SCAN_FINISHED = "scan_finished"  # hashed, unreadable, reused
     CACHE_DISCARDED = "cache_discarded"  # reason
     BASELINE_CREATED = "baseline_created"  # files, root_hash
     CHECK_COMPLETE = "check_complete"  # the keys of ChangeReport.to_dict()
@@ -175,10 +184,10 @@ def compare_snapshots(
     return added, modified, deleted
 
 
-def _copy_hashing(source: Path, destination: Path) -> str:
-    """Copy source to destination in chunks and return the SHA-256 of the bytes copied."""
+def _copy_hashing(reader: BinaryIO, destination: Path) -> str:
+    """Copy an open file to destination in chunks and return the SHA-256 of the bytes copied."""
     digest = hashlib.sha256()
-    with source.open("rb") as reader, destination.open("wb") as writer:
+    with destination.open("wb") as writer:
         while chunk := reader.read(CHUNK_SIZE):
             digest.update(chunk)
             writer.write(chunk)
@@ -200,18 +209,58 @@ def _link_hash(path: Path) -> str:
     return LINK_PREFIX + hashlib.sha256(os.fsencode(os.readlink(path))).hexdigest()
 
 
-def _normalize(rel_path: str | Path) -> str:
+def normalize_path(rel_path: str | Path) -> str:
     """Turn a caller's relative path into the engine's form, such as 'pkg/mod.py'.
 
     Raises UnsafePathError for anything but a plain relative path: absolute
     paths, drive letters, '..' parts, colons (Windows uses them for drives and
-    alternate data streams), NUL characters and empty paths.
+    alternate data streams), NUL characters, empty paths, and parts ending in
+    a dot or space (Windows drops those, so the path would name another file).
     """
     text = str(rel_path).replace("\\", "/")
     pure = PurePosixPath(text)
-    if not pure.parts or pure.is_absolute() or ".." in pure.parts or ":" in text or "\0" in text:
+    if (
+        not pure.parts
+        or pure.is_absolute()
+        or ".." in pure.parts
+        or ":" in text
+        or "\0" in text
+        or any(part[-1] in (".", " ") for part in pure.parts)
+    ):
         raise UnsafePathError(f"Not a safe relative path: {rel_path!r}")
     return pure.as_posix()
+
+
+# What _walk lists for each entry: its details, or why it cannot be opened safely.
+Entry = os.stat_result | str
+ODD_NAME = "Windows cannot open this name safely."
+
+
+def _inside_unlisted(key: str, present: Mapping[str, Entry]) -> bool:
+    """True if a folder holding key could not be listed, so key's absence proves nothing."""
+    parts = key.split("/")
+    return any(isinstance(present.get("/".join(parts[:end])), str) for end in range(1, len(parts)))
+
+
+def _windows_rewrites(entry: os.DirEntry[str]) -> bool:
+    """True for a name Windows would change when it is opened by path.
+
+    Win32 drops a trailing dot or space and maps device names such as NUL or
+    CON to devices, so opening such a name reaches something else entirely.
+    """
+    return entry.name[-1:] in (".", " ") or os.path.abspath(entry.path) != entry.path
+
+
+def _exclusive(operation: Operation) -> Operation:
+    """Make an engine operation hold the data folder's lock while it runs."""
+
+    @functools.wraps(operation)
+    def locked(self: IntegrityEngine, *args: Any, **kwargs: Any) -> Any:
+        """Run the operation inside the lock."""
+        with self._locked():
+            return operation(self, *args, **kwargs)
+
+    return locked  # type: ignore[return-value]
 
 
 def _make_writable(path: Path) -> None:
@@ -233,6 +282,7 @@ class IntegrityEngine:
         data_paths: config.DataPaths | None = None,
         full_rehash_every: int | None = None,
         on_event: EventCallback | None = None,
+        lock_timeout: float = LOCK_TIMEOUT_SECONDS,
     ) -> None:
         """Set up the engine; any argument left out is taken from config.py.
 
@@ -250,10 +300,18 @@ class IntegrityEngine:
         if data_root.is_relative_to(self.root) or self.root.is_relative_to(data_root):
             raise ValueError("The data folder and the watched folder must not contain each other.")
         self._on_event = on_event
-        self._key = config.get_hmac_key(self.paths.secrets)
+        self._signing_key = config.get_hmac_key(self.paths.secrets)
+        self._held = threading.local()  # how deeply this thread is inside locked operations
+        self.lock_timeout = lock_timeout  # longest wait for another part of the monitor to finish
+        # Full reads of the folder done by this engine: its checks, with a new
+        # baseline counting as one. Kept in memory, not in the cache file, so
+        # an engine that starts on an existing baseline re-reads every file on
+        # its first check, catching changes made while nothing was watching.
+        self._checks = 0
 
     # ----------------------------------------------------------- operations
 
+    @_exclusive
     def create_baseline(self) -> str:
         """Trust the watched folder as it is now; return the new baseline's root hash.
 
@@ -261,9 +319,15 @@ class IntegrityEngine:
         and saved (replacing any earlier one), vault copies nothing refers to
         are removed, and the cache is primed so the next check can skip
         untouched files. Raises IntegrityError if a file cannot be read or the
-        folder contains links, which cannot be verified or restored.
+        folder contains links or names Windows rewrites, which cannot be
+        verified or restored.
         """
         entries = self._walk()
+        odd = [f"{key} ({info})" for key, info in entries.items() if isinstance(info, str)]
+        if odd:
+            raise IntegrityError(
+                "These can't be opened safely; rename, fix or remove them first: " + ", ".join(odd)
+            )
         links = [key for key, info in entries.items() if _is_link(info)]
         if links:
             raise IntegrityError(
@@ -276,29 +340,32 @@ class IntegrityEngine:
             try:
                 digest = self._store_in_vault(self.root / key)
             except OSError as exc:
-                raise IntegrityError(f"Could not read {key}: {exc}") from exc
+                raise IntegrityError(f"Could not copy {key} into the vault: {exc}") from exc
             files[key] = digest
             cache[key] = CacheEntry(info.st_size, info.st_mtime_ns, digest)
-            self._emit(Event.FILE_HASHED, path=key, done=done, total=len(entries))
-        self._emit(Event.SCAN_FINISHED, hashed=len(entries), reused=0)
+            self._emit(Event.FILE_HASHED, path=key, sha256=digest, done=done, total=len(entries))
+        self._emit(Event.SCAN_FINISHED, hashed=len(entries), unreadable=0, reused=0)
         root = self._save_baseline(files)
+        self._save_cache(cache)
+        self._checks = 1  # every file was just read
         self._prune_vault(files.values())
-        self._save_cache(cache, check_count=0)
         self._emit(Event.BASELINE_CREATED, files=len(files), root_hash=root)
         return root
 
+    @_exclusive
     def check(self) -> ChangeReport:
         """Compare the watched folder with the baseline and report what changed.
 
         Files whose size and modification time match the cache are not read
-        again, except on every full_rehash_every-th check, which re-reads all.
+        again, except on every full_rehash_every-th check and on the first
+        check of an engine that did not create the baseline, which re-read all.
         """
         baseline = self._load_baseline()
-        cache, check_count = self._load_cache()
-        check_count += 1
-        full_rehash = check_count % self.full_rehash_every == 0
+        cache = self._load_cache()
+        full_rehash = self._checks % self.full_rehash_every == 0
+        self._checks += 1
         current, new_cache = self._snapshot(cache, full_rehash)
-        self._save_cache(new_cache, check_count)
+        self._save_cache(new_cache)
         added, modified, deleted = compare_snapshots(baseline, current)
         report = ChangeReport(
             added=tuple(added),
@@ -312,6 +379,7 @@ class IntegrityEngine:
         self._emit(Event.CHECK_COMPLETE, **report.to_dict())
         return report
 
+    @_exclusive
     def restore(self, rel_path: str | Path) -> Path | None:
         """Put a modified or deleted file back exactly as the baseline recorded it.
 
@@ -320,7 +388,7 @@ class IntegrityEngine:
         first, and that copy's location is returned (None if nothing was there).
         """
         files = self._load_baseline()
-        key = _normalize(rel_path)
+        key = normalize_path(rel_path)
         if key not in files:
             raise IntegrityError(f"{key} is not in the baseline; quarantine added files instead.")
         target = self._inside(key)
@@ -336,10 +404,14 @@ class IntegrityEngine:
                 temp.unlink(missing_ok=True)
         except OSError as exc:
             raise IntegrityError(f"Could not restore {key}: {exc}") from exc
-        self._forget_cached(key)
         self._emit(Event.FILE_RESTORED, path=key, preserved=str(preserved) if preserved else None)
+        try:
+            self._forget_cached(key)
+        except OSError:
+            pass  # a stale cache entry only means the next check reads the file again
         return preserved
 
+    @_exclusive
     def quarantine(self, rel_path: str | Path) -> Path:
         """Move a file that is not in the baseline out of the watched folder.
 
@@ -348,12 +420,14 @@ class IntegrityEngine:
         the link itself; whatever it points to is never touched.
         """
         files = self._load_baseline()
-        key = _normalize(rel_path)
+        key = normalize_path(rel_path)
         if key in files:
             raise IntegrityError(f"{key} is in the baseline; restore it instead.")
         entries = self._walk()
         if key not in entries:  # exact names only, so Windows aliases can't sneak through
             raise IntegrityError(f"{key} is not a file in the watched folder.")
+        if isinstance(entries[key], str):
+            raise IntegrityError(f"{key} cannot open safely ({entries[key]}); remove it by hand.")
         source = self._inside(key)
         destination = self._quarantine_slot(key)
         try:
@@ -366,6 +440,7 @@ class IntegrityEngine:
         self._emit(Event.FILE_QUARANTINED, path=key, destination=str(destination))
         return destination
 
+    @_exclusive
     def approve(self, report: ChangeReport, paths: Iterable[str | Path] | None = None) -> str:
         """Accept reported changes into a new signed baseline; return its root hash.
 
@@ -380,14 +455,24 @@ class IntegrityEngine:
         changed = {*report.added, *report.modified, *report.deleted}
         if isinstance(paths, (str, Path)):
             paths = [paths]
-        selected = changed if paths is None else {_normalize(path) for path in paths}
+        selected = changed if paths is None else {normalize_path(path) for path in paths}
         unknown = selected - changed
         if unknown:
             raise IntegrityError("Not changes in this report: " + ", ".join(sorted(unknown)))
+        for key in selected:
+            # A report is data from the caller, so its paths are checked too. Only
+            # the approved ones matter: an unsafe name elsewhere blocks nothing.
+            if normalize_path(key) != key:
+                raise UnsafePathError(f"Not a safe relative path in the report: {key!r}")
+        # Exact names: a file renamed only in case is a deletion plus an addition,
+        # and each half can be approved on its own.
+        present = self._walk()
         for key in sorted(selected):
             if key in report.deleted:
-                if os.path.lexists(self._inside(key)):
+                if key in present:
                     raise StaleReportError(f"{key} has come back since the report.")
+                if _inside_unlisted(key, present):
+                    raise IntegrityError(f"{key} is in a folder that could not be listed, so it may still be there.")
                 files.pop(key, None)
             else:
                 files[key] = self._approve_file(key, report.current_hashes[key])
@@ -396,6 +481,7 @@ class IntegrityEngine:
         self._emit(Event.CHANGES_APPROVED, paths=sorted(selected), root_hash=root)
         return root
 
+    @_exclusive
     def read_current(self, rel_path: str | Path, max_bytes: int | None = None) -> bytes | None:
         """Return a file's bytes as they are now, or None if there is no such file.
 
@@ -403,10 +489,13 @@ class IntegrityEngine:
         Raises IntegrityError for a link (links are never followed) or for a
         file larger than max_bytes.
         """
-        key = _normalize(rel_path)
-        info = self._walk().get(key)
-        if info is None:
+        key = normalize_path(rel_path)
+        entries = self._walk()
+        if key not in entries:
             return None
+        info = entries[key]
+        if isinstance(info, str):
+            raise IntegrityError(f"{key} cannot open safely ({info}), so it is not read.")
         if _is_link(info):
             raise IntegrityError(f"{key} is a link; links are never followed.")
         if max_bytes is not None and info.st_size > max_bytes:
@@ -417,6 +506,29 @@ class IntegrityEngine:
             raise IntegrityError(f"{key} grew past the {max_bytes}-byte limit while being read.")
         return data
 
+    @_exclusive
+    def hash_current(self, rel_path: str | Path) -> str | None:
+        """Return the SHA-256 of a file as it is now, or None if there is no such file.
+
+        The file is read in chunks, so its size does not matter. Only exact
+        names of regular files are read; links and names Windows rewrites
+        raise IntegrityError.
+        """
+        key = normalize_path(rel_path)
+        entries = self._walk()
+        if key not in entries:
+            return None
+        info = entries[key]
+        if isinstance(info, str) or _is_link(info):
+            raise IntegrityError(f"{key} is a link or cannot open safely, so it is not read.")
+        try:
+            return hash_file(self._inside(key))
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise IntegrityError(f"Could not read {key}: {exc}") from exc
+
+    @_exclusive
     def read_baseline(self, rel_path: str | Path) -> bytes | None:
         """Return a file's known-good bytes from the vault, or None if it is not in the baseline.
 
@@ -424,7 +536,7 @@ class IntegrityEngine:
         raised if it is missing or altered.
         """
         files = self._load_baseline()
-        key = _normalize(rel_path)
+        key = normalize_path(rel_path)
         if key not in files:
             return None
         try:
@@ -435,14 +547,67 @@ class IntegrityEngine:
             raise VaultError(f"The vault copy of {key} has been altered.")
         return data
 
+    @_exclusive
+    def baseline_files(self) -> dict[str, str]:
+        """Return the verified baseline as a map of relative path to SHA-256.
+
+        Raises BaselineMissingError if there is none and BaselineTamperedError
+        if it fails verification.
+        """
+        return dict(self._load_baseline())
+
+    @_exclusive
+    def rotate_signing_key(self, new_key_hex: str) -> None:
+        """Replace the signing key, re-signing the current baseline and cache with it.
+
+        The baseline is verified with the old key first, so a tampered baseline
+        is never blessed by the new key. The new key is saved to secrets.json.
+        Raises ConfigError for a key that is not at least 64 hex characters,
+        and the usual baseline errors if the baseline cannot be verified. If
+        saving fails part-way, the old key is put back before the error is raised.
+        """
+        try:
+            new_key = bytes.fromhex(new_key_hex)
+        except ValueError:
+            new_key = b""
+        if len(new_key) < config.HMAC_KEY_BYTES:
+            raise config.ConfigError(f"The signing key must be at least {config.HMAC_KEY_BYTES * 2} hex characters.")
+        try:
+            files: dict[str, str] | None = self._load_baseline()
+        except BaselineMissingError:
+            files = None
+        cache = self._load_cache() if files is not None else {}
+        old_secrets = config.load_secrets(self.paths.secrets)
+        old_key = self._signing_key
+        try:
+            self._resign(files, cache, new_key, {**old_secrets, config.HMAC_KEY_NAME: new_key_hex})
+        except BaseException:
+            # Put everything back under the old key, so an intact baseline never
+            # ends up looking tampered with.
+            self._resign(files, cache, old_key, old_secrets)
+            raise
+
+    def _resign(
+        self, files: dict[str, str] | None, cache: dict[str, CacheEntry], key: bytes, secrets: dict[str, str]
+    ) -> None:
+        """Save secrets holding a signing key, then sign the baseline and cache with it."""
+        config.save_secrets(secrets, self.paths.secrets)
+        self._signing_key = key
+        if files is not None:
+            self._save_baseline(files)
+            self._save_cache(cache)
+
     # -------------------------------------------------------------- scanning
 
-    def _walk(self) -> dict[str, os.stat_result]:
+    def _walk(self) -> dict[str, Entry]:
         """List every file and link in the watched folder by relative path, sorted.
 
         Links are listed but never followed. Each entry is stat'ed directly,
         because a Windows folder listing can show stale sizes and times for
-        files that are open.
+        files that are open. A name Windows would rewrite, and a subfolder
+        that cannot be listed, is listed with the reason instead of its
+        details and is never opened, so the check goes on and reports it.
+        Raises IntegrityError if the watched folder itself cannot be listed.
         """
         try:
             info = os.lstat(self.root)
@@ -450,7 +615,7 @@ class IntegrityEngine:
             raise IntegrityError(f"Watched folder not found: {self.root}") from None
         if _is_link(info) or not stat.S_ISDIR(info.st_mode):
             raise IntegrityError(f"Watched folder is not a plain folder: {self.root}")
-        found: dict[str, os.stat_result] = {}
+        found: dict[str, Entry] = {}
         pending = [(self.root, "")]
         while pending:
             folder, prefix = pending.pop()
@@ -458,8 +623,16 @@ class IntegrityEngine:
                 listing = list(os.scandir(folder))
             except FileNotFoundError:
                 continue  # removed while the folder was being scanned
+            except OSError as exc:
+                if not prefix:
+                    raise IntegrityError(f"Could not list the watched folder: {exc}") from exc
+                found[prefix.rstrip("/")] = f"Could not list this folder: {exc}"
+                continue
             for entry in listing:
                 key = prefix + entry.name
+                if _windows_rewrites(entry):
+                    found[key] = ODD_NAME
+                    continue
                 try:
                     info = os.lstat(entry.path)
                 except FileNotFoundError:
@@ -484,6 +657,10 @@ class IntegrityEngine:
         new_cache: dict[str, CacheEntry] = {}
         to_hash: list[tuple[str, os.stat_result]] = []
         for key, info in entries.items():
+            if isinstance(info, str):
+                hashes[key] = UNREADABLE
+                self._emit(Event.FILE_UNREADABLE, path=key, error=info)
+                continue
             cached = None if full_rehash or _is_link(info) else cache.get(key)
             if cached is not None and (cached.size, cached.mtime_ns) == (info.st_size, info.st_mtime_ns):
                 hashes[key] = cached.sha256
@@ -491,6 +668,7 @@ class IntegrityEngine:
             else:
                 to_hash.append((key, info))
         self._emit(Event.SCAN_STARTED, files=len(entries), to_hash=len(to_hash), full_rehash=full_rehash)
+        hashed = unreadable = 0
         for done, (key, info) in enumerate(to_hash, start=1):
             path = self.root / key
             try:
@@ -499,15 +677,17 @@ class IntegrityEngine:
                 continue  # deleted since the folder was listed, so it is reported as deleted
             except OSError as exc:  # locked or access denied: report it instead of stopping
                 hashes[key] = UNREADABLE
+                unreadable += 1
                 self._emit(Event.FILE_UNREADABLE, path=key, error=str(exc))
                 continue
+            hashed += 1
             hashes[key] = digest
             if not _is_link(info):
                 # The size and time were read before the file was, so any later
                 # write changes them and forces a fresh hash next time.
                 new_cache[key] = CacheEntry(info.st_size, info.st_mtime_ns, digest)
-            self._emit(Event.FILE_HASHED, path=key, done=done, total=len(to_hash))
-        self._emit(Event.SCAN_FINISHED, hashed=len(to_hash), reused=len(entries) - len(to_hash))
+            self._emit(Event.FILE_HASHED, path=key, sha256=digest, done=done, total=len(to_hash))
+        self._emit(Event.SCAN_FINISHED, hashed=hashed, unreadable=unreadable, reused=len(new_cache) - hashed)
         return hashes, new_cache
 
     # ----------------------------------------------------------------- paths
@@ -520,7 +700,9 @@ class IntegrityEngine:
         resolved, so a link there is handled as the link itself.
         """
         path = self.root.joinpath(*key.split("/"))
-        if path.parent.resolve() != path.parent:
+        # Compared as text: Path equality ignores case on Windows, which would
+        # accept a folder that exists only under another case.
+        if str(path.parent.resolve()) != str(path.parent):
             raise UnsafePathError(f"{key} is reached through a link or leaves the watched folder.")
         return path
 
@@ -562,18 +744,25 @@ class IntegrityEngine:
         self.paths.vault.mkdir(parents=True, exist_ok=True)
         temp = make_temp_file(self.paths.vault)
         try:
-            digest = _copy_hashing(path, temp)
+            with path.open("rb") as reader:
+                digest = _copy_hashing(reader, temp)
             replace_file(temp, self.paths.vault / digest)
         finally:
             temp.unlink(missing_ok=True)
         return digest
 
     def _copy_from_vault(self, key: str, digest: str, destination: Path) -> None:
-        """Copy the vault copy of a file to destination, checking its hash on the way."""
+        """Copy the vault copy of a file to destination, checking its hash on the way.
+
+        The vault copy is opened on its own first, so only its absence is
+        reported as a VaultError; a problem with destination stays an OSError.
+        """
         try:
-            actual = _copy_hashing(self.paths.vault / digest, destination)
+            reader = (self.paths.vault / digest).open("rb")
         except FileNotFoundError:
             raise VaultError(f"The vault has no copy of {key}.") from None
+        with reader:
+            actual = _copy_hashing(reader, destination)
         if actual != digest:
             raise VaultError(f"The vault copy of {key} has been altered.")
 
@@ -583,8 +772,11 @@ class IntegrityEngine:
             return
         wanted = set(keep)
         for item in self.paths.vault.iterdir():
-            if SHA256_HEX.fullmatch(item.name) and item.name not in wanted:
-                item.unlink()
+            if SHA256_HEX.fullmatch(item.name) and item.name not in wanted and item.is_file():
+                try:
+                    item.unlink()
+                except OSError:
+                    pass  # held open by another program; the next prune removes it
 
     def _approve_file(self, key: str, reported: str) -> str:
         """Copy an added or modified file into the vault and return its hash.
@@ -602,7 +794,7 @@ class IntegrityEngine:
         except FileNotFoundError:
             raise StaleReportError(f"{key} was deleted after the report.") from None
         except OSError as exc:
-            raise IntegrityError(f"Could not read {key}: {exc}") from exc
+            raise IntegrityError(f"Could not copy {key} into the vault: {exc}") from exc
         if digest != reported:
             raise StaleReportError(f"{key} changed again after the report.")
         return digest
@@ -612,7 +804,7 @@ class IntegrityEngine:
     def _sign(self, payload: Mapping[str, Any]) -> str:
         """Return the HMAC-SHA256 of a payload's canonical JSON form."""
         canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
-        return hmac.new(self._key, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
+        return hmac.new(self._signing_key, canonical.encode("utf-8"), hashlib.sha256).hexdigest()
 
     def _write_signed(self, path: Path, payload: dict[str, Any]) -> None:
         """Save a payload to path together with its signature."""
@@ -625,11 +817,16 @@ class IntegrityEngine:
         is not a JSON object, its signature does not match, or it uses another
         format version.
         """
-        document = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            document = json.loads(path.read_text(encoding="utf-8"))
+        except RecursionError:
+            raise ValueError("it is nested too deeply") from None
         if not isinstance(document, dict):
             raise ValueError("it is not a JSON object")
         signature = document.pop("signature", None)
         expected = self._sign(document)
+        # Compared as bytes: compare_digest raises TypeError for non-ASCII text,
+        # which would escape as a crash instead of a failed verification.
         if not isinstance(signature, str) or not hmac.compare_digest(
             signature.encode("utf-8"), expected.encode("utf-8")
         ):
@@ -652,8 +849,10 @@ class IntegrityEngine:
             payload = self._read_signed(self.paths.baseline)
         except FileNotFoundError:
             raise BaselineMissingError("No baseline yet; create one first.") from None
-        except ValueError as exc:
+        except ValueError as exc:  # also covers undecodable bytes
             raise BaselineTamperedError(f"The baseline failed verification: {exc}.") from None
+        except OSError as exc:
+            raise IntegrityError(f"Could not read the baseline: {exc}") from exc
         files = payload.get("files")
         if (
             not isinstance(files, dict)
@@ -683,8 +882,8 @@ class IntegrityEngine:
         )
         return root
 
-    def _load_cache(self) -> tuple[dict[str, CacheEntry], int]:
-        """Return the verified hash cache and the number of checks since the baseline.
+    def _load_cache(self) -> dict[str, CacheEntry]:
+        """Return the verified hash cache.
 
         A missing cache is simply empty. A corrupt or tampered one is reported
         with a CACHE_DISCARDED event and ignored, which costs one slower check.
@@ -693,31 +892,55 @@ class IntegrityEngine:
             payload = self._read_signed(self.paths.cache)
             if not self._is_this_folder(payload.get("watched_dir")):
                 raise ValueError("it was made for a different folder")
-            entries = {key: CacheEntry(*value) for key, value in payload["files"].items()}
-            return entries, int(payload["check_count"])
+            return {key: CacheEntry(*value) for key, value in payload["files"].items()}
         except FileNotFoundError:
-            return {}, 0
-        except (ValueError, TypeError, KeyError, AttributeError) as exc:
+            return {}
+        except (ValueError, TypeError, KeyError, AttributeError, OSError) as exc:
             self._emit(Event.CACHE_DISCARDED, reason=str(exc))
-            return {}, 0
+            return {}
 
-    def _save_cache(self, entries: Mapping[str, CacheEntry], check_count: int) -> None:
-        """Sign and save the hash cache and the number of checks since the baseline."""
+    def _save_cache(self, entries: Mapping[str, CacheEntry]) -> None:
+        """Sign and save the hash cache."""
         self._write_signed(
             self.paths.cache,
             {
                 "version": FORMAT_VERSION,
                 "watched_dir": str(self.root),
-                "check_count": check_count,
                 "files": dict(entries),
             },
         )
 
     def _forget_cached(self, key: str) -> None:
         """Drop one file from the hash cache so the next check reads it again."""
-        entries, check_count = self._load_cache()
+        entries = self._load_cache()
         if entries.pop(key, None) is not None:
-            self._save_cache(entries, check_count)
+            self._save_cache(entries)
+
+    @contextmanager
+    def _locked(self) -> Iterator[None]:
+        """Hold the data folder's lock; IntegrityError if another part of the monitor keeps it.
+
+        An operation that runs inside another one on the same thread reuses the
+        lock already held, instead of waiting for itself.
+        """
+        if getattr(self._held, "depth", 0):
+            self._held.depth += 1
+            try:
+                yield
+            finally:
+                self._held.depth -= 1
+            return
+        try:
+            lock = exclusive_lock(self.paths.lock, self.lock_timeout)
+            lock.__enter__()
+        except OSError as exc:
+            raise IntegrityError(f"The data folder is busy in another part of the monitor: {exc}") from exc
+        self._held.depth = 1
+        try:
+            yield
+        finally:
+            self._held.depth = 0
+            lock.__exit__(None, None, None)
 
     def _emit(self, event: Event, **data: Any) -> None:
         """Send an event to the on_event callback, if there is one."""

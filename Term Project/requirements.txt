@@ -8,5 +8,11 @@ yara-python>=4.3
 mcp>=1.9,<2  # FastMCP lives in mcp 1.x; mcp 2 renamed it to MCPServer
 requests>=2.31
 
+# Part 3: the agent and watcher
+anthropic>=2.19  # beta Messages streaming with fallbacks and output_config
+
+# Part 4: the browser interface
+nicegui>=4.1  # NiceGUI 3 and later serve the page from ui.run(root=...)
+
 # Running the tests
 pytest>=8.0

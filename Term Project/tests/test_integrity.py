@@ -7,15 +7,19 @@ import json
 import os
 import shutil
 import stat
+import threading
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import config
 import integrity
+from fileutils import exclusive_lock
 from integrity import (
     BaselineMissingError,
     BaselineTamperedError,
+    ChangeReport,
     Event,
     IntegrityEngine,
     IntegrityError,
@@ -159,9 +163,15 @@ def test_root_hash_depends_only_on_names_and_hashes() -> None:
 
 def test_compare_snapshots_sorts_changes_into_three_lists() -> None:
     """Added, modified and deleted paths are each reported in sorted order."""
-    baseline = {"same.py": "1", "changed.py": "2", "gone.py": "3", "also-gone.py": "4"}
-    current = {"same.py": "1", "changed.py": "X", "new.py": "5"}
-    assert compare_snapshots(baseline, current) == (["new.py"], ["changed.py"], ["also-gone.py", "gone.py"])
+    baseline = {"same.py": "1", "z-changed.py": "2", "a-changed.py": "2", "m-gone.py": "3", "b-gone.py": "4",
+                "y-gone.py": "5", "c-gone.py": "6", "x-gone.py": "7"}
+    current = {"same.py": "1", "z-changed.py": "X", "a-changed.py": "X", "w-new.py": "5", "d-new.py": "6",
+               "v-new.py": "7", "e-new.py": "8", "u-new.py": "9"}
+    assert compare_snapshots(baseline, current) == (
+        ["d-new.py", "e-new.py", "u-new.py", "v-new.py", "w-new.py"],
+        ["a-changed.py", "z-changed.py"],
+        ["b-gone.py", "c-gone.py", "m-gone.py", "x-gone.py", "y-gone.py"],
+    )
 
 
 # --------------------------------------------------------------- baseline
@@ -302,8 +312,20 @@ def test_signed_but_inconsistent_baseline_is_rejected(
     document = read_baseline(data_paths)
     del document["signature"]
     document.update(change)
+    if "root_hash" not in change and isinstance(document["files"], dict):
+        document["root_hash"] = root_hash(document["files"])  # so only the bad hash is wrong
     baselined._write_signed(data_paths.baseline, document)
     with pytest.raises(BaselineTamperedError, match="inconsistent"):
+        baselined.check()
+
+
+def test_baseline_in_an_unknown_format_is_rejected(baselined: IntegrityEngine, data_paths: config.DataPaths) -> None:
+    """A correctly signed baseline of another format version is not trusted."""
+    document = read_baseline(data_paths)
+    del document["signature"]
+    document["version"] = 2
+    baselined._write_signed(data_paths.baseline, document)
+    with pytest.raises(BaselineTamperedError, match="format version 2"):
         baselined.check()
 
 
@@ -357,12 +379,18 @@ def test_every_tenth_check_is_a_full_rehash_by_default(baselined: IntegrityEngin
     assert flags == ([False] * 9 + [True]) * 2
 
 
-def test_check_count_survives_a_restart(watched: Path, data_paths: config.DataPaths) -> None:
-    """The full-rehash schedule carries on across engine restarts."""
-    IntegrityEngine(watched, data_paths, full_rehash_every=3).create_baseline()
-    IntegrityEngine(watched, data_paths, full_rehash_every=3).check()
-    IntegrityEngine(watched, data_paths, full_rehash_every=3).check()
-    assert IntegrityEngine(watched, data_paths, full_rehash_every=3).check().full_rehash
+def test_a_restarted_engine_rereads_every_file_first(watched: Path, data_paths: config.DataPaths) -> None:
+    """An engine starting on an existing baseline re-hashes all files on its first check.
+
+    A change that kept its size and time while nothing was watching is
+    therefore caught at once, and the schedule is not read from any file.
+    """
+    IntegrityEngine(watched, data_paths, full_rehash_every=10).create_baseline()
+    modify_keeping_size_and_mtime(watched / "utils.py", SAMPLE["utils.py"].upper())
+    restarted = IntegrityEngine(watched, data_paths, full_rehash_every=10)
+    first = restarted.check()
+    assert first.full_rehash and first.modified == ("utils.py",)
+    assert not restarted.check().full_rehash
 
 
 def test_tampered_cache_is_discarded(
@@ -679,8 +707,25 @@ def test_approve_refuses_links(baselined: IntegrityEngine, watched: Path, tmp_pa
     """A reported link cannot be approved into the baseline."""
     (tmp_path / "outside").mkdir()
     make_junction(watched / "linked", tmp_path / "outside")
-    with pytest.raises(IntegrityError, match="link"):
+    with pytest.raises(IntegrityError, match="can't be approved"):
         baselined.approve(baselined.check())
+
+
+def test_approve_refuses_a_folder_swapped_for_a_junction(
+    baselined: IntegrityEngine, watched: Path, tmp_path: Path, data_paths: config.DataPaths
+) -> None:
+    """A file reached through a junction is not approved, even when its bytes match the report."""
+    write(watched / "pkg" / "new.py", b"NEW = 1\n")
+    report = baselined.check()
+    outside = tmp_path / "outside"
+    write(outside / "helpers.py", SAMPLE["pkg/helpers.py"])
+    write(outside / "new.py", b"NEW = 1\n")
+    shutil.rmtree(watched / "pkg")
+    make_junction(watched / "pkg", outside)
+    before = data_paths.baseline.read_bytes()
+    with pytest.raises(UnsafePathError):
+        baselined.approve(report, ["pkg/new.py"])
+    assert data_paths.baseline.read_bytes() == before
 
 
 def test_file_symlink_is_reported_and_moved_as_a_link(baselined: IntegrityEngine, watched: Path, tmp_path: Path) -> None:
@@ -794,9 +839,9 @@ def test_read_current_refuses_aliases_links_and_big_files(
 ) -> None:
     """Only exact names are read, links are never followed, and the size limit holds."""
     assert baselined.read_current("UTILS.PY") is None
-    assert baselined.read_current("utils.py.") is None
-    with pytest.raises(UnsafePathError):
-        baselined.read_current("../outside.py")
+    for alias in ("utils.py.", "utils.py ", "pkg./helpers.py", "../outside.py"):
+        with pytest.raises(UnsafePathError):
+            baselined.read_current(alias)
     with pytest.raises(IntegrityError, match="limit"):
         baselined.read_current("utils.py", max_bytes=5)
     write(tmp_path / "outside" / "secret.py", b"secret\n")
@@ -834,8 +879,372 @@ def test_progress_is_reported_through_events_not_printing(
     write(watched / "utils.py", b"changed\n")
     report = engine.check()
     assert recorder.types() == ["scan_started", "file_hashed", "scan_finished", "check_complete"]
-    assert recorder.data(Event.FILE_HASHED) == [{"path": "utils.py", "done": 1, "total": 1}]
+    assert recorder.data(Event.FILE_HASHED) == [{"path": "utils.py", "sha256": sha(b"changed\n"), "done": 1, "total": 1}]
     assert recorder.data(Event.CHECK_COMPLETE) == [report.to_dict()]
+    assert recorder.data(Event.SCAN_FINISHED) == [{"hashed": 1, "unreadable": 0, "reused": 2}]
+    write(watched / "extra.py", b"x = 1\n")
+    engine.restore("utils.py")
+    engine.quarantine("extra.py")
+    (watched / "main.py").unlink()
+    engine.approve(engine.check())
     assert all(type(event_type) is str for event_type in recorder.types())
     json.dumps(recorder.events)
     assert capsys.readouterr() == ("", "")
+
+
+# ------------------------------------------------- review fixes
+
+
+def test_scan_counts_only_files_actually_hashed(
+    baselined: IntegrityEngine, watched: Path, recorder: EventRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """scan_finished counts hashed, unreadable and reused files separately."""
+    real_hash_file = integrity.hash_file
+
+    def locked(path: Path) -> str:
+        """Pretend utils.py is locked by another program."""
+        if path.name == "utils.py":
+            raise PermissionError("locked")
+        return real_hash_file(path)
+
+    monkeypatch.setattr(integrity, "hash_file", locked)
+    write(watched / "utils.py", b"changed\n")
+    write(watched / "main.py", b"changed too\n")
+    baselined.check()
+    assert recorder.data(Event.SCAN_FINISHED) == [{"hashed": 1, "unreadable": 1, "reused": 1}]
+
+
+def test_approve_refuses_unsafe_paths_inside_the_report(
+    baselined: IntegrityEngine, data_paths: config.DataPaths, tmp_path: Path
+) -> None:
+    """A report is caller data: a path in it that leaves the folder is refused, not signed in."""
+    outside = tmp_path / "outside.py"
+    write(outside, b"secret\n")
+    before = data_paths.baseline.read_bytes()
+    report = baselined.check()
+    for bad in (str(outside), "../outside.py", "pkg\\helpers.py"):
+        forged = ChangeReport(**{**report.to_dict(), "added": (bad,), "current_hashes": {bad: sha(b"secret\n")}})
+        with pytest.raises(UnsafePathError):
+            baselined.approve(forged)
+    assert data_paths.baseline.read_bytes() == before
+
+
+def deny_listing(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
+    """Make every folder called name impossible to list."""
+    real_scandir = os.scandir
+
+    def denied(path: Any) -> Any:
+        """Refuse to list the named folder."""
+        if Path(path).name == name:
+            raise PermissionError("access denied")
+        return real_scandir(path)
+
+    monkeypatch.setattr(integrity.os, "scandir", denied)
+
+
+def test_unlistable_folder_is_reported_and_the_check_goes_on(
+    baselined: IntegrityEngine, watched: Path, recorder: EventRecorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A subfolder that cannot be listed is flagged as unreadable while the rest is still checked."""
+    write(watched / "utils.py", b"changed\n")
+    deny_listing(monkeypatch, "pkg")
+    report = baselined.check()
+    assert report.modified == ("utils.py",)
+    assert report.added == ("pkg",) and report.current_hashes["pkg"] == integrity.UNREADABLE
+    assert report.deleted == ("pkg/helpers.py",)
+    assert "Could not list this folder" in recorder.data(Event.FILE_UNREADABLE)[0]["error"]
+    with pytest.raises(IntegrityError, match="could not be listed"):
+        baselined.approve(report, ["pkg/helpers.py"])
+    with pytest.raises(IntegrityError, match="can't be approved"):
+        baselined.approve(report, ["pkg"])
+    baselined.approve(report, ["utils.py"])  # the rest can still be dealt with
+
+
+def test_unlistable_watched_folder_is_an_integrity_error(
+    baselined: IntegrityEngine, watched: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the watched folder itself cannot be listed, the check fails with IntegrityError."""
+    deny_listing(monkeypatch, watched.name)
+    with pytest.raises(IntegrityError, match="Could not list the watched folder"):
+        baselined.check()
+
+
+def test_baseline_refuses_an_unlistable_folder(
+    engine: IntegrityEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A folder that cannot be listed cannot be trusted into a baseline."""
+    deny_listing(monkeypatch, "pkg")
+    with pytest.raises(IntegrityError, match="can't be opened safely.*pkg"):
+        engine.create_baseline()
+
+
+def test_unreadable_baseline_file_is_an_integrity_error(
+    baselined: IntegrityEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A baseline that cannot be opened (for example while locked) gives IntegrityError."""
+    real_read_text = Path.read_text
+
+    def locked(path: Path, *args: Any, **kwargs: Any) -> str:
+        """Pretend baseline.json is locked."""
+        if path.name == "baseline.json":
+            raise PermissionError("locked")
+        return real_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", locked)
+    with pytest.raises(IntegrityError, match="Could not read the baseline") as caught:
+        baselined.check()
+    assert not isinstance(caught.value, BaselineTamperedError)
+
+
+def test_deeply_nested_files_are_rejected_cleanly(
+    baselined: IntegrityEngine, data_paths: config.DataPaths, recorder: EventRecorder
+) -> None:
+    """JSON nested too deeply to parse discards the cache and fails the baseline, without crashing."""
+    data_paths.cache.write_text("[" * 100_000, encoding="utf-8")
+    baselined.check()
+    assert "nested too deeply" in recorder.data(Event.CACHE_DISCARDED)[0]["reason"]
+    data_paths.baseline.write_text("[" * 100_000, encoding="utf-8")
+    with pytest.raises(BaselineTamperedError, match="nested too deeply"):
+        baselined.check()
+
+
+def make_odd_name(folder: Path, name: str) -> Path:
+    """Create a file whose name Win32 would rewrite, using the \\\\?\\ prefix that keeps it as is."""
+    path = folder / name
+    raw = "\\\\?\\" + str(path)
+    try:
+        with open(raw, "wb") as handle:
+            handle.write(b"hidden\n")
+    except OSError as exc:
+        pytest.skip(f"cannot create {name!r} here: {exc}")
+    return Path(raw)
+
+
+@pytest.mark.parametrize("name", ["utils.py.", "utils.py ", "new. "])
+def test_names_windows_rewrites_are_unreadable_and_never_opened(
+    baselined: IntegrityEngine, watched: Path, name: str
+) -> None:
+    """A trailing dot or space is reported as unreadable, and is never read, quarantined or approved."""
+    raw = make_odd_name(watched, name)
+    try:
+        report = baselined.check()
+        assert report.added == (name,)
+        assert report.current_hashes[name] == integrity.UNREADABLE
+        assert report.modified == ()  # utils.py itself was not touched
+        with pytest.raises(UnsafePathError):
+            baselined.quarantine(name)
+        with pytest.raises(UnsafePathError):
+            baselined.read_current(name)
+        with pytest.raises(UnsafePathError):
+            baselined.approve(report)
+        with pytest.raises(UnsafePathError):
+            baselined.approve(report, [name])
+        assert (watched / "utils.py").read_bytes() == SAMPLE["utils.py"]
+    finally:
+        os.remove(raw)
+
+
+def test_baseline_refuses_names_windows_rewrites(engine: IntegrityEngine, watched: Path) -> None:
+    """A folder holding such a name cannot be baselined until it is renamed."""
+    raw = make_odd_name(watched, "main.py.")
+    try:
+        with pytest.raises(IntegrityError, match="can't be opened safely"):
+            engine.create_baseline()
+    finally:
+        os.remove(raw)
+
+
+def test_case_only_rename_can_be_approved(baselined: IntegrityEngine, watched: Path) -> None:
+    """Renaming a file only in case is a deletion plus an addition, and both can be approved."""
+    os.rename(watched / "utils.py", watched / "UTILS.py")
+    report = baselined.check()
+    assert (report.added, report.deleted) == (("UTILS.py",), ("utils.py",))
+    baselined.approve(report)
+    assert not baselined.check().has_changes
+
+
+def test_restore_refuses_a_folder_renamed_only_in_case(baselined: IntegrityEngine, watched: Path) -> None:
+    """A folder that exists only under another case is not treated as the baseline's folder."""
+    os.rename(watched / "pkg", watched / "PKG")
+    assert baselined.check().deleted == ("pkg/helpers.py",)
+    with pytest.raises(UnsafePathError):
+        baselined.restore("pkg/helpers.py")
+
+
+def test_failed_vault_cleanup_does_not_undo_an_approval(
+    baselined: IntegrityEngine, watched: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A vault copy that cannot be deleted yet is left for later; the approval still stands."""
+    write(watched / "utils.py", b"new version\n")
+    report = baselined.check()
+    real_unlink = Path.unlink
+
+    def busy(path: Path, *args: Any, **kwargs: Any) -> None:
+        """Refuse to delete vault copies, as a virus scanner holding them would."""
+        if path.parent.name == "vault" and not path.name.startswith(".cim-"):
+            raise PermissionError("in use")
+        real_unlink(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "unlink", busy)
+    root = baselined.approve(report)
+    assert root == baselined.check().baseline_root_hash
+    assert (baselined.paths.vault / sha(SAMPLE["utils.py"])).exists()  # pruned next time instead
+
+
+def test_engines_take_turns_with_the_data_folder(baselined: IntegrityEngine, data_paths: config.DataPaths) -> None:
+    """While another part of the monitor holds the data folder lock, an operation waits for it."""
+    finished = threading.Event()
+
+    def check_in_background() -> None:
+        """Run a check, which needs the lock."""
+        baselined.check()
+        finished.set()
+
+    with exclusive_lock(data_paths.lock):
+        worker = threading.Thread(target=check_in_background)
+        worker.start()
+        assert not finished.wait(0.3)
+    assert finished.wait(10)
+    worker.join()
+
+
+def test_busy_data_folder_is_an_integrity_error(
+    baselined: IntegrityEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If the lock cannot be had, the operation fails with IntegrityError instead of a raw OSError."""
+
+    def never_free(path: Path, timeout: float) -> None:
+        """Fail as msvcrt.locking does after ten tries."""
+        raise OSError("Resource deadlock avoided")
+
+    monkeypatch.setattr(integrity, "exclusive_lock", never_free)
+    with pytest.raises(IntegrityError, match="busy"):
+        baselined.check()
+
+
+def test_vault_pruning_leaves_folders_alone(baselined: IntegrityEngine, data_paths: config.DataPaths) -> None:
+    """Only files are pruned from the vault; a folder with a hash-like name is not touched."""
+    odd = data_paths.vault / ("0" * 64)
+    odd.mkdir()
+    baselined.create_baseline()
+    assert odd.is_dir()
+
+
+
+@pytest.mark.parametrize("same_size", [True, False])
+def test_quick_check_notices_a_changed_size_or_time(baselined: IntegrityEngine, watched: Path, same_size: bool) -> None:
+    """Between full rehashes a file is read again when either its size or its time changed."""
+    target = watched / "utils.py"
+    before = os.stat(target)
+    if same_size:  # same length, new time
+        target.write_bytes(SAMPLE["utils.py"].upper())
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns + 2_000_000_000))
+    else:  # new length, old time
+        target.write_bytes(SAMPLE["utils.py"] + b"# more\n")
+        os.utime(target, ns=(before.st_atime_ns, before.st_mtime_ns))
+    report = baselined.check()
+    assert not report.full_rehash
+    assert report.modified == ("utils.py",)
+
+
+def test_a_deletion_alone_counts_as_a_change(baselined: IntegrityEngine, watched: Path) -> None:
+    """A report whose only change is a deletion still has changes."""
+    (watched / "main.py").unlink()
+    report = baselined.check()
+    assert report.has_changes and report.to_dict()["deleted"] == ["main.py"]
+
+
+def test_recreating_the_baseline_prunes_old_vault_copies(
+    baselined: IntegrityEngine, watched: Path, data_paths: config.DataPaths
+) -> None:
+    """A new baseline keeps only the vault copies it refers to."""
+    write(watched / "utils.py", b"version 2\n")
+    baselined.create_baseline()
+    assert not (data_paths.vault / sha(SAMPLE["utils.py"])).exists()
+    assert (data_paths.vault / sha(b"version 2\n")).exists()
+
+
+def test_restore_into_a_folder_it_cannot_write_is_not_a_vault_error(
+    baselined: IntegrityEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A problem writing the restored file is reported as such, not as a missing vault copy."""
+    real_copy = integrity._copy_hashing
+
+    def unwritable(reader: Any, destination: Path) -> str:
+        """Fail to open the destination, as a moved folder would."""
+        raise FileNotFoundError(f"no such folder: {destination.parent}")
+
+    monkeypatch.setattr(integrity, "_copy_hashing", unwritable)
+    with pytest.raises(IntegrityError, match="Could not restore") as caught:
+        baselined.restore("utils.py")
+    assert not isinstance(caught.value, VaultError)
+    monkeypatch.setattr(integrity, "_copy_hashing", real_copy)
+
+
+def test_baseline_files_returns_the_verified_map(baselined: IntegrityEngine) -> None:
+    """baseline_files gives every known-good hash, and a copy the caller may change."""
+    files = baselined.baseline_files()
+    assert files == {name: sha(data) for name, data in SAMPLE.items()}
+    files.clear()
+    assert baselined.baseline_files()
+
+
+def test_rotating_the_signing_key_keeps_the_baseline_valid(
+    baselined: IntegrityEngine, watched: Path, data_paths: config.DataPaths
+) -> None:
+    """A new signing key re-signs the baseline, so neither this engine nor a new one sees tampering."""
+    root = read_baseline(data_paths)["root_hash"]
+    new_key = "cd" * 32
+    baselined.rotate_signing_key(new_key)
+    assert config.load_secrets(data_paths.secrets)[config.HMAC_KEY_NAME] == new_key
+    assert not baselined.check().has_changes
+    assert not IntegrityEngine(watched, data_paths).check().has_changes
+    assert read_baseline(data_paths)["root_hash"] == root
+
+
+def test_rotating_the_key_never_blesses_a_tampered_baseline(
+    baselined: IntegrityEngine, data_paths: config.DataPaths
+) -> None:
+    """If the baseline already fails verification, the key is not changed."""
+    old = config.load_secrets(data_paths.secrets)[config.HMAC_KEY_NAME]
+    document = read_baseline(data_paths)
+    document["files"]["utils.py"] = "0" * 64
+    data_paths.baseline.write_text(json.dumps(document), encoding="utf-8")
+    with pytest.raises(BaselineTamperedError):
+        baselined.rotate_signing_key("cd" * 32)
+    assert config.load_secrets(data_paths.secrets)[config.HMAC_KEY_NAME] == old
+
+
+@pytest.mark.parametrize("bad", ["", "abc", "zz" * 32, "ab" * 31])
+def test_rotating_to_a_weak_key_is_refused(baselined: IntegrityEngine, bad: str) -> None:
+    """Keys shorter than 32 bytes of hex are refused."""
+    with pytest.raises(config.ConfigError):
+        baselined.rotate_signing_key(bad)
+
+
+def test_rotating_the_key_without_a_baseline_just_saves_it(engine: IntegrityEngine, data_paths: config.DataPaths) -> None:
+    """With no baseline yet, the new key is simply stored."""
+    engine.rotate_signing_key("ef" * 32)
+    assert config.load_secrets(data_paths.secrets)[config.HMAC_KEY_NAME] == "ef" * 32
+
+
+def test_a_failed_key_rotation_puts_the_old_key_back(
+    baselined: IntegrityEngine, watched: Path, data_paths: config.DataPaths, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If re-signing fails part-way, the old key and a valid baseline are restored."""
+    old = config.load_secrets(data_paths.secrets)[config.HMAC_KEY_NAME]
+    real_save = baselined._save_cache
+    calls = []
+
+    def fail_once(entries: Any) -> None:
+        """Fail the first cache save, as a full disk might."""
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError("disk full")
+        real_save(entries)
+
+    monkeypatch.setattr(baselined, "_save_cache", fail_once)
+    with pytest.raises(OSError, match="disk full"):
+        baselined.rotate_signing_key("cd" * 32)
+    assert config.load_secrets(data_paths.secrets)[config.HMAC_KEY_NAME] == old
+    assert not IntegrityEngine(watched, data_paths).check().has_changes

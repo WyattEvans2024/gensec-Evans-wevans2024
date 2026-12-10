@@ -1,14 +1,24 @@
-"""Shared test setup for the code integrity monitor."""
+"""Shared test setup for the code integrity monitor.
+
+Before config is imported, the home folder is pointed at an empty temporary
+one, so even code that bypasses the fixtures below can never reach the real
+data folder in the user's home.
+"""
 
 from __future__ import annotations
 
-from pathlib import Path
-from typing import Any
+import os
+import tempfile
 
-import pytest
-import requests
+os.environ["USERPROFILE"] = os.environ["HOME"] = tempfile.mkdtemp(prefix="cim-test-home-")
 
-import config
+from pathlib import Path  # noqa: E402 - the imports below must see the temporary home
+from typing import Any  # noqa: E402
+
+import pytest  # noqa: E402
+import requests  # noqa: E402
+
+import config  # noqa: E402
 
 
 @pytest.fixture(autouse=True)

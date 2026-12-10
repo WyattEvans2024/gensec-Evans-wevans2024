@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 from collections.abc import Iterable
 from datetime import datetime, timezone
-from pathlib import Path
 from typing import Any
 
 import config
@@ -23,7 +22,6 @@ def log_alert(
     summary: str,
     details: str = "",
     paths: Iterable[str] = (),
-    log_path: Path | None = None,
 ) -> dict[str, Any]:
     """Append one alert to the alert log and return the entry that was written.
 
@@ -40,7 +38,7 @@ def log_alert(
         "details": details,
         "paths": list(paths),
     }
-    log_path = log_path or config.DATA_PATHS.alert_log
+    log_path = config.DATA_PATHS.alert_log
     log_path.parent.mkdir(parents=True, exist_ok=True)
     with log_path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(entry) + "\n")

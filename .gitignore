@@ -5,3 +5,7 @@ __pycache__/
 .ipynb_checkpoints/
 .env
 .env.*
+
+# Demo samples written by make_demo_files.py (antivirus may flag them)
+Term Project/Demo Files/
+.pytest_cache/
