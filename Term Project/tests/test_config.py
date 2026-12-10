@@ -24,9 +24,17 @@ def test_data_folder_is_outside_the_repo() -> None:
 
 
 def test_every_data_location_is_inside_the_data_folder(tmp_path: Path) -> None:
-    """Keys, baseline, cache, vault, quarantine and alert log all live in the data folder."""
+    """Keys, baseline, caches, vault, quarantine and alert log all live in the data folder."""
     paths = config.DataPaths(tmp_path)
-    locations = (paths.secrets, paths.baseline, paths.cache, paths.vault, paths.quarantine, paths.alert_log)
+    locations = (
+        paths.secrets,
+        paths.baseline,
+        paths.cache,
+        paths.vault,
+        paths.quarantine,
+        paths.enrichment_cache,
+        paths.alert_log,
+    )
     assert all(location.parent == tmp_path for location in locations)
     assert len(set(locations)) == len(locations)
 

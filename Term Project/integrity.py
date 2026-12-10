@@ -396,6 +396,45 @@ class IntegrityEngine:
         self._emit(Event.CHANGES_APPROVED, paths=sorted(selected), root_hash=root)
         return root
 
+    def read_current(self, rel_path: str | Path, max_bytes: int | None = None) -> bytes | None:
+        """Return a file's bytes as they are now, or None if there is no such file.
+
+        Only exact names of regular files in the watched folder are read.
+        Raises IntegrityError for a link (links are never followed) or for a
+        file larger than max_bytes.
+        """
+        key = _normalize(rel_path)
+        info = self._walk().get(key)
+        if info is None:
+            return None
+        if _is_link(info):
+            raise IntegrityError(f"{key} is a link; links are never followed.")
+        if max_bytes is not None and info.st_size > max_bytes:
+            raise IntegrityError(f"{key} is {info.st_size} bytes, over the {max_bytes}-byte limit.")
+        with self._inside(key).open("rb") as handle:
+            data = handle.read() if max_bytes is None else handle.read(max_bytes + 1)
+        if max_bytes is not None and len(data) > max_bytes:
+            raise IntegrityError(f"{key} grew past the {max_bytes}-byte limit while being read.")
+        return data
+
+    def read_baseline(self, rel_path: str | Path) -> bytes | None:
+        """Return a file's known-good bytes from the vault, or None if it is not in the baseline.
+
+        The vault copy is checked against the baseline hash; VaultError is
+        raised if it is missing or altered.
+        """
+        files = self._load_baseline()
+        key = _normalize(rel_path)
+        if key not in files:
+            return None
+        try:
+            data = (self.paths.vault / files[key]).read_bytes()
+        except FileNotFoundError:
+            raise VaultError(f"The vault has no copy of {key}.") from None
+        if hashlib.sha256(data).hexdigest() != files[key]:
+            raise VaultError(f"The vault copy of {key} has been altered.")
+        return data
+
     # -------------------------------------------------------------- scanning
 
     def _walk(self) -> dict[str, os.stat_result]:

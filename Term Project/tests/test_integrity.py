@@ -776,6 +776,44 @@ def test_approve_refuses_paths_not_in_the_report(baselined: IntegrityEngine, wat
         baselined.approve(baselined.check(), ["main.py"])
 
 
+# ---------------------------------------------------------------- reading
+
+
+def test_read_current_and_baseline(baselined: IntegrityEngine, watched: Path) -> None:
+    """Both versions of a file can be read; missing ones come back as None."""
+    write(watched / "utils.py", b"version 2\n")
+    write(watched / "new.py", b"x = 1\n")
+    assert baselined.read_current("utils.py") == b"version 2\n"
+    assert baselined.read_baseline("utils.py") == SAMPLE["utils.py"]
+    assert baselined.read_baseline("new.py") is None
+    assert baselined.read_current("ghost.py") is None
+
+
+def test_read_current_refuses_aliases_links_and_big_files(
+    baselined: IntegrityEngine, watched: Path, tmp_path: Path
+) -> None:
+    """Only exact names are read, links are never followed, and the size limit holds."""
+    assert baselined.read_current("UTILS.PY") is None
+    assert baselined.read_current("utils.py.") is None
+    with pytest.raises(UnsafePathError):
+        baselined.read_current("../outside.py")
+    with pytest.raises(IntegrityError, match="limit"):
+        baselined.read_current("utils.py", max_bytes=5)
+    write(tmp_path / "outside" / "secret.py", b"secret\n")
+    make_junction(watched / "linked", tmp_path / "outside")
+    with pytest.raises(IntegrityError, match="link"):
+        baselined.read_current("linked")
+
+
+def test_read_baseline_checks_the_vault_copy(
+    baselined: IntegrityEngine, data_paths: config.DataPaths
+) -> None:
+    """An altered vault copy is never returned as the baseline version."""
+    (data_paths.vault / sha(SAMPLE["utils.py"])).write_bytes(b"altered\n")
+    with pytest.raises(VaultError, match="altered"):
+        baselined.read_baseline("utils.py")
+
+
 # ----------------------------------------------------------------- events
 
 

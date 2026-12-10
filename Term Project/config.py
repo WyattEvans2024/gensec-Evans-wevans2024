@@ -23,8 +23,20 @@ DATA_DIR = Path.home() / ".code-integrity-monitor"
 CHECK_INTERVAL_SECONDS = 5  # pause between two checks of the watched folder
 FULL_REHASH_EVERY = 10  # every Nth check re-reads every file instead of trusting size and mtime
 
-HMAC_KEY_NAME = "hmac_key"  # entry in secrets.json that holds the baseline signing key
+RULES_PATH = PROJECT_DIR / "rules" / "intruder.yar"  # YARA rules used by scanner.py
+
+HTTP_TIMEOUT_SECONDS = 10  # longest wait for any threat-intelligence service
+ENRICHMENT_CACHE_HOURS = 24  # how long lookup results are reused before asking again
+MAX_INDICATOR_LOOKUPS = 25  # most indicators looked up for one file, to spare API quotas
+MAX_TOOL_FILE_BYTES = 1_000_000  # largest file whose contents the MCP tools will read
+MAX_TOOL_TEXT_CHARS = 60_000  # longest text one MCP tool sends back to the model
+
+# Entries in secrets.json. A lookup whose key is missing reports "not configured".
+HMAC_KEY_NAME = "hmac_key"  # the baseline signing key, created automatically
 HMAC_KEY_BYTES = 32
+VIRUSTOTAL_KEY_NAME = "virustotal_api_key"
+ABUSEIPDB_KEY_NAME = "abuseipdb_api_key"
+URLHAUS_KEY_NAME = "urlhaus_auth_key"
 
 
 class ConfigError(Exception):
@@ -39,7 +51,7 @@ class DataPaths:
 
     @property
     def secrets(self) -> Path:
-        """API keys and the baseline signing key."""
+        """API keys for the lookup services and the baseline signing key."""
         return self.root / "secrets.json"
 
     @property
@@ -63,8 +75,13 @@ class DataPaths:
         return self.root / "quarantine"
 
     @property
+    def enrichment_cache(self) -> Path:
+        """Recent threat-intelligence lookup results, so the same question isn't asked twice."""
+        return self.root / "enrichment_cache.json"
+
+    @property
     def alert_log(self) -> Path:
-        """Log of the monitor's alerts, written by the later parts of the project."""
+        """Log of the monitor's alerts and actions, one JSON object per line."""
         return self.root / "alerts.log"
 
 
